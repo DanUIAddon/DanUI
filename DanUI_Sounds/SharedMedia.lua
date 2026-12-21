@@ -1,22 +1,26 @@
 -------------------------------------------------------------------------------
--- DanUI - Shared Media
+-- DanUI_Sounds - Shared Media
 --
 -- Registers the DUI soundpack (formerly the standalone "SharedMedia_UB" addon)
 -- with LibSharedMedia-3.0 so it shows up in every LSM-aware sound dropdown:
 -- DanUI's own modules (BreakTimer, LowHealthReminder, CombatAlerts),
 -- WeakAuras, BigWigs, etc.
 --
+-- Packaged as its own sub-addon (DanUI_Sounds) in the same release zip so users
+-- can disable DanUI in WoW's AddOn List and keep only the soundpack enabled.
+--
 -- The display names are kept byte-for-byte identical to the old SharedMedia_UB
 -- registrations - DanUI stores the LSM *name* in DanUIDB, so changing them here
 -- would silently reset everyone's saved sound picks.
 --
--- Files live in DanUI\Sounds\ and DanUI\Textures\.
+-- Sound files live in DanUI_Sounds\Sounds\. Arrow textures remain in
+-- DanUI\Textures\ so existing WeakAuras referencing them by path keep working.
 -------------------------------------------------------------------------------
 local LSM = LibStub:GetLibrary("LibSharedMedia-3.0")
 
-local SOUND = [[Interface\AddOns\DanUI\Sounds\]]
+local SOUND = [[Interface\AddOns\DanUI_Sounds\Sounds\]]
 
--- name shown in dropdowns -> file in DanUI\Sounds\
+-- name shown in dropdowns -> file in DanUI_Sounds\Sounds\
 local sounds = {
     -- Voice clips / memes
     { "|cFFFFFF00FREDORAWR|r",          "UB_FREDORAWR.ogg" },
@@ -116,6 +120,7 @@ local sounds = {
     { "|cFF9CAF88gorightdodgewavestts|r","gorightdodgewavestts.mp3" },
     { "|cFF9CAF88runtobigeggtts|r",     "runtobigeggtts.mp3" },
     { "|cFFFFFF00tyler_kitten|r",       "tyler_kitten.mp3" },
+    { "|cFFFFFF00osrs_ghostdeath|r",    "osrs_ghostdeath.ogg" },
 }
 
 for _, entry in ipairs(sounds) do

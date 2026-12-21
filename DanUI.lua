@@ -1693,7 +1693,10 @@ function DUI_ShowScrollDropdown(anchor, items, onSelect, currentValue, opts)
         genericPicker = p
     end
     if genericPicker:IsShown() and genericPicker.lastAnchor == anchor then genericPicker:Hide(); return end
-    genericPicker.lastAnchor = anchor; genericPicker:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -2)
+    local width = (opts and opts.width) or 180
+    genericPicker:SetWidth(width)
+    genericPicker.content:SetWidth(width - 30)
+    genericPicker.lastAnchor = anchor; genericPicker:ClearAllPoints(); genericPicker:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -2)
     local rowHeight, maxVisible = 20, 20
     local numItems = #items; local visibleRows = math.min(numItems, maxVisible)
     genericPicker:SetHeight((visibleRows * rowHeight) + 10); genericPicker.content:SetHeight(numItems * rowHeight)
@@ -1703,9 +1706,10 @@ function DUI_ShowScrollDropdown(anchor, items, onSelect, currentValue, opts)
             local data = items[i]
             if not genericPicker.buttons[i] then
                 local b = CreateFrame("Button", nil, genericPicker.content, "BackdropTemplate")
-                b:SetSize(145, rowHeight); b:SetPoint("TOPLEFT", 0, -((i - 1) * rowHeight))
+                b:SetSize(width - 35, rowHeight); b:SetPoint("TOPLEFT", 0, -((i - 1) * rowHeight))
                 b.text = b:CreateFontString(nil, "OVERLAY", "DUI_FontSmall")
                 b.text:SetPoint("LEFT", 5, 0); b.text:SetPoint("RIGHT", -5, 0); b.text:SetJustifyH("LEFT")
+                b.text:SetWordWrap(false)
                 b:SetScript("OnEnter", function(self) self.text:SetTextColor(unpack(DUI_Theme.Accent)) end)
                 b:SetScript("OnLeave", function(self) if genericPicker.currentValue ~= self.val then self.text:SetTextColor(unpack(self.defaultColor or {1,1,1})) end end)
                 b:SetScript("OnClick", function(self)
@@ -1717,6 +1721,7 @@ function DUI_ShowScrollDropdown(anchor, items, onSelect, currentValue, opts)
                 genericPicker.buttons[i] = b
             end
             local btn = genericPicker.buttons[i]
+            btn:SetWidth(width - 35)
             btn.val, btn.txt = data.value, data.text; btn.text:SetText(data.text)
             local color = data.color or ((data.checked and {1,0,0}) or ((currentValue == data.value and {unpack(DUI_Theme.Accent)}) or {1,1,1}))
             if type(color) == "table" then
@@ -3050,3 +3055,119 @@ MainFrame:HookScript("OnShow", function()
     end
 
 end)
+
+-- ===========================================================================
+-- 12. ONE-TIME SOUNDPACK SPLIT NOTICE
+--
+-- Shown once per account after the soundpack moved into the bundled
+-- DanUI_Sounds sub-addon, so users know they can uncheck DanUI in WoW's
+-- AddOn List to run the soundpack on its own. Pressing "I Acknowledge"
+-- persists DanUIDB.SeenSoundsSplitNotice = true and it never appears again.
+-- ===========================================================================
+do
+    local noticeFrame
+    local watcher = CreateFrame("Frame")
+
+    local function IsSoundsAddonLoaded()
+        if C_AddOns and C_AddOns.IsAddOnLoaded then
+            return C_AddOns.IsAddOnLoaded("DanUI_Sounds")
+        end
+        return IsAddOnLoaded and IsAddOnLoaded("DanUI_Sounds")
+    end
+
+    local function BuildNoticeFrame()
+        local f = CreateFrame("Frame", "DUI_SoundsSplitNotice", UIParent, "BackdropTemplate")
+        f:SetFrameStrata("DIALOG")
+        f:SetSize(440, 220)
+        f:SetPoint("CENTER", UIParent, "CENTER", 0, 60)
+        f:SetClampedToScreen(true)
+        f:SetMovable(true)
+        f:EnableMouse(true)
+        f:RegisterForDrag("LeftButton")
+        f:SetScript("OnDragStart", f.StartMoving)
+        f:SetScript("OnDragStop", f.StopMovingOrSizing)
+        f:SetBackdrop({
+            bgFile   = "Interface\\Buttons\\WHITE8X8",
+            edgeFile = "Interface\\Buttons\\WHITE8X8",
+            edgeSize = 2,
+        })
+        f:SetBackdropColor(unpack(DUI_Theme.MainBG))
+        f:SetBackdropBorderColor(unpack(DUI_Theme.Accent))
+        DUI_RegisterMainBG(f, "bg")
+        DUI_RegisterAccent(f, "border")
+        DUI_AddDropShadow(f)
+
+        local title = f:CreateFontString(nil, "OVERLAY", "DUI_FontLarge")
+        title:SetPoint("TOP", 0, -9)
+        title:SetText("Dan UI - Soundpack Update")
+        DUI_AddTitleChrome(f)
+
+        local soundsName = DUI_AccentText("Dan UI - Sounds")
+        local mainName   = DUI_AccentText("Dan UI")
+        local msg = "The Dan UI soundpack has been split into its own bundled addon: "
+            .. soundsName .. " (DanUI_Sounds).\n\n"
+            .. "Both " .. mainName .. " and " .. soundsName
+            .. " are enabled automatically, and your existing sound selections are unchanged.\n\n"
+            .. "If you only want the soundpack without any of Dan UI's other features, "
+            .. "open WoW's AddOns menu, uncheck " .. mainName
+            .. ", and leave " .. soundsName .. " enabled."
+
+        if not IsSoundsAddonLoaded() then
+            msg = msg .. "\n\n|cFFFFD100Note:|r Dan UI - Sounds is not currently enabled "
+                .. "in your AddOns list. Enable it and /reload if you want the soundpack."
+        end
+
+        local body = f:CreateFontString(nil, "OVERLAY", "DUI_FontSmall")
+        body:SetPoint("TOPLEFT", 20, -46)
+        body:SetWidth(400)
+        body:SetJustifyH("LEFT")
+        body:SetWordWrap(true)
+        body:SetSpacing(3)
+        body:SetTextColor(0.9, 0.9, 0.9)
+        body:SetText(msg)
+
+        local btn = CreateFrame("Button", nil, f, "BackdropTemplate")
+        btn:SetSize(140, 26)
+        btn:SetPoint("BOTTOM", 0, 16)
+        btn:SetText("I Acknowledge")
+        StyleAsTealTab(btn)
+        btn:SetBackdropBorderColor(unpack(DUI_Theme.Accent))
+        DUI_RegisterAccent(btn, "border")
+        btn:SetScript("OnClick", function()
+            DanUIDB = DanUIDB or {}
+            DanUIDB.SeenSoundsSplitNotice = true
+            f:Hide()
+            watcher:UnregisterAllEvents()
+        end)
+
+        -- Size to the actual wrapped text so Expressway vs Barlow never clips.
+        local textH = body:GetStringHeight() or 120
+        f:SetHeight(math.max(190, math.ceil(textH) + 108))
+        return f
+    end
+
+    local function ShowNotice()
+        if DanUIDB and DanUIDB.SeenSoundsSplitNotice then
+            watcher:UnregisterAllEvents()
+            return
+        end
+        if InCombatLockdown() then return end
+        if not noticeFrame then noticeFrame = BuildNoticeFrame() end
+        noticeFrame:Show()
+    end
+
+    watcher:RegisterEvent("PLAYER_ENTERING_WORLD")
+    watcher:SetScript("OnEvent", function(self, event)
+        if event == "PLAYER_ENTERING_WORLD" then
+            self:UnregisterEvent("PLAYER_ENTERING_WORLD")
+            if DanUIDB and DanUIDB.SeenSoundsSplitNotice then return end
+            self:RegisterEvent("PLAYER_REGEN_DISABLED")
+            self:RegisterEvent("PLAYER_REGEN_ENABLED")
+            ShowNotice()
+        elseif event == "PLAYER_REGEN_DISABLED" then
+            if noticeFrame and noticeFrame:IsShown() then noticeFrame:Hide() end
+        elseif event == "PLAYER_REGEN_ENABLED" then
+            ShowNotice()
+        end
+    end)
+end

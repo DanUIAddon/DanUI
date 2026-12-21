@@ -16,7 +16,7 @@ Timeline.lua
 # Application License) and a movie clip. The local install keeps them; the
 # packager strips their registrations (--@do-not-package@).
 Fonts/Expressway.TTF
-Sounds/UB_VADERNO.ogg
+DanUI_Sounds/Sounds/UB_VADERNO.ogg
 
 # Dev notes and tooling - kept on this machine only.
 CLAUDE.md

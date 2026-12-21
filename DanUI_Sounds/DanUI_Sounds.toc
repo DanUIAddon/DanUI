@@ -1,0 +1,11 @@
+## Interface: 120100
+## Title: Dan UI - Sounds
+## Notes: Soundpack for Dan UI (registered with LibSharedMedia-3.0). Can be enabled on its own without Dan UI.
+## Version: @project-version@
+## X-License: GPL-3.0-or-later
+
+Libs\LibStub\LibStub.lua
+Libs\CallbackHandler-1.0\CallbackHandler-1.0.lua
+Libs\LibSharedMedia-3.0\LibSharedMedia-3.0.lua
+
+SharedMedia.lua

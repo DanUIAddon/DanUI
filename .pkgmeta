@@ -1,6 +1,11 @@
 # Read by the BigWigs packager (.github/workflows/release.yml) when a v* tag is pushed.
 package-as: DanUI
 
+# Ships the soundpack as a sibling addon folder in the same release zip so users
+# can uncheck DanUI in WoW's AddOn List and keep only DanUI_Sounds enabled.
+move-folders:
+  DanUI/DanUI_Sounds: DanUI_Sounds
+
 # Left out of the release zip. The All Rights Reserved modules are not listed here
 # because .gitignore already keeps them out of the repo, and the packager builds
 # from the repo; their TOC lines are stripped by #@do-not-package@ in DanUI.toc.

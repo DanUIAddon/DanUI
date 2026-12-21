@@ -5,7 +5,7 @@
 ## X-License: GPL-3.0-or-later
 ## SavedVariables: DanUIDB
 ## SavedVariablesPerCharacter: DanUICharDB
-## OptionalDeps: BigWigs, PremadeRegions, RaiderIO, Auctionator
+## OptionalDeps: DanUI_Sounds, BigWigs, PremadeRegions, RaiderIO, Auctionator
 
 # X-Flavor is read by LFGFilter/Init.lua (vendored Premade Groups Filter) to
 # pick its client-specific code paths.
@@ -17,10 +17,8 @@ Libs\LibCustomGlow-1.0\LibCustomGlow-1.0.xml
 Libs\CallbackHandler-1.0\CallbackHandler-1.0.lua
 Libs\LibSharedMedia-3.0\LibSharedMedia-3.0.lua
 
-# 1b. Soundpack (merged in from the standalone SharedMedia_UB addon).
-# Must load before DanUI.lua so the sounds exist by the time modules build their
-# LSM dropdowns.
-SharedMedia.lua
+# Note: The soundpack lives in the bundled DanUI_Sounds sub-addon (listed in
+# OptionalDeps above so it loads before DanUI.lua whenever both are enabled).
 
 # 2. Core Framework (Must be before any modules)
 DanUI.lua

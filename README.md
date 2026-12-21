@@ -67,7 +67,7 @@ Open it with `/dan`, `/dui` or the minimap button.
 ### Also included
 
 - **Theming:** you pick the accent, background and secondary colours plus the panel opacity, and every DanUI window uses them.
-- **A soundpack:** the sounds are registered with LibSharedMedia, so other addons can use them as well.
+- **A soundpack (`Dan UI - Sounds`):** shipped as its own bundled addon in the same download and registered with LibSharedMedia, so other addons can use the sounds. If you only want the soundpack, uncheck **Dan UI** in WoW's AddOns menu and leave **Dan UI - Sounds** enabled.
 - **Settings search:** type in the main window to find any setting in any module.
 
 ## Installation
@@ -77,7 +77,8 @@ DanUI is published through GitHub Releases.
 - **WowUp** or **CurseBreaker:** add `https://github.com/DanUIAddon/DanUI` as a GitHub addon.
 - **Manual install:** download `DanUI-<version>.zip` from the
   [latest release](https://github.com/DanUIAddon/DanUI/releases/latest) and extract it into
-  `World of Warcraft/_retail_/Interface/AddOns/`. The result should be `AddOns/DanUI/DanUI.toc`.
+  `World of Warcraft/_retail_/Interface/AddOns/`. The result should be `AddOns/DanUI/DanUI.toc`
+  and `AddOns/DanUI_Sounds/DanUI_Sounds.toc`.
 
 ### Optional dependencies
 

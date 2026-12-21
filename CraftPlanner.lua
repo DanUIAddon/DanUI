@@ -74,6 +74,14 @@ function DUI_GetCraftPlannerDefaults()
         -- Last concentration reading per character and expansion profession:
         -- conc["Name-Realm"][childSkillLineID] = { amount, max, cycleMS, time }.
         conc = {},
+        -- Stabilized Derivate recycling: chosen potion itemID, plus the Recycle
+        -- Potions recipeID, Alchemy's base skillLineID, accepted potion IDs, and
+        -- Stabilized Derivate's itemID discovered from the client at runtime.
+        recyclePotionID = nil,
+        recycleRecipeID = nil,
+        recycleSkillLineID = nil,
+        recyclePotions = {},
+        derivateItemID = nil,
     }
 end
 
@@ -85,6 +93,7 @@ function DUI_InitCraftPlannerDB()
     db.entries = db.entries or {}
     db.tiers = db.tiers or {}
     db.conc = db.conc or {}
+    db.recyclePotions = db.recyclePotions or {}
     myEntries = nil
     return db
 end
@@ -637,13 +646,14 @@ end
 
 -- Selecting a recipe needs its profession open first. OpenTradeSkill is a server
 -- round trip, so the recipe is selected when TRADE_SKILL_SHOW reports back.
-local pendingOpenRecipe
+local pendingOpenRecipe, pendingOpenRecycle
 local function OpenRecipe(entry)
     local info = ShownRecipeInfo()
     if info then
         C_TradeSkillUI.OpenRecipe(entry.recipeID)
         return
     end
+    pendingOpenRecycle = nil
     pendingOpenRecipe = entry.recipeID
     C_TradeSkillUI.OpenTradeSkill(entry.skillLineID)
 end
@@ -758,6 +768,10 @@ local function Craft()
         Announce("enchants have to be made with Blizzard's own Create button.")
         return
     end
+    if UnitCastingInfo("player") or UnitChannelInfo("player") then
+        Announce("wait for the current craft to finish first.")
+        return
+    end
 
     local tx = form:GetTransaction()
     local count = Remaining(entry)
@@ -765,6 +779,15 @@ local function Craft()
     if #short > 0 then
         Announce("|cffff8080not enough of the pinned tier:|r %s. Change the tier under Reagents, or buy more.",
             table.concat(short, ", "))
+        return
+    end
+    local missing = MissingFor(entry)
+    if #missing > 0 then
+        local parts = {}
+        for _, m in ipairs(missing) do
+            parts[#parts + 1] = string.format("%dx %s", m.count, ItemName(m.itemID))
+        end
+        Announce("|cffff8080still missing reagents:|r %s.", table.concat(parts, ", "))
         return
     end
 
@@ -1113,6 +1136,327 @@ local function Deposit(manual)
 end
 
 -------------------------------------------------------------------------------
+-- Stabilized Derivate recycling
+-------------------------------------------------------------------------------
+
+-- Alchemy's base skillLineID in retail, used only as a fallback before Alchemy
+-- has been opened once to record its live skillLineID.
+local ALCHEMY_SKILL_LINE_ID = 171
+local DERIVATE_NAME = "stabilized derivate"
+
+local function ItemQuality(itemID)
+    if not itemID then return nil end
+    local q = C_TradeSkillUI.GetItemCraftedQualityByItemInfo
+        and C_TradeSkillUI.GetItemCraftedQualityByItemInfo(itemID)
+    if type(q) == "number" and q > 0 then return q end
+    q = C_TradeSkillUI.GetItemReagentQualityByItemInfo
+        and C_TradeSkillUI.GetItemReagentQualityByItemInfo(itemID)
+    if type(q) == "number" and q > 0 then return q end
+end
+
+local function PotionLabel(itemID)
+    if not itemID then return "Not set" end
+    local name = ItemName(itemID)
+    local q = ItemQuality(itemID)
+    return q and (name .. " (Q" .. q .. ")") or name
+end
+
+-- Matches Stabilized Derivate by cached itemID first (so it works even before
+-- item names finish loading), then by name. Once matched by name, the itemID
+-- is saved account-wide.
+local function IsDerivateItem(itemID)
+    if not itemID then return false end
+    if db and db.derivateItemID and itemID == db.derivateItemID then return true end
+    local name = (C_Item.GetItemNameByID and C_Item.GetItemNameByID(itemID))
+        or C_Item.GetItemInfo(itemID)
+    if not name then
+        namesPending[itemID] = true
+        if C_Item.RequestLoadItemData then pcall(C_Item.RequestLoadItemData, itemID) end
+        return false
+    end
+    if name:lower() == DERIVATE_NAME then
+        if db then db.derivateItemID = itemID end
+        return true
+    end
+    return false
+end
+
+-- How many Stabilized Derivates `entry` (default: this character's next craft)
+-- is still missing, along with its itemID and the entry itself.
+local function MissingDerivate(entry)
+    if not (db and db.enabled and db.runActive) then return 0 end
+    entry = entry or NextToCraft()
+    if not entry then return 0 end
+    for _, m in ipairs(MissingFor(entry)) do
+        if IsDerivateItem(m.itemID) then
+            return m.count, m.itemID, entry
+        end
+    end
+    return 0
+end
+
+local function OpenBaseSkillLineID()
+    local prof = (C_TradeSkillUI.GetChildProfessionInfo and C_TradeSkillUI.GetChildProfessionInfo())
+        or (C_TradeSkillUI.GetBaseProfessionInfo and C_TradeSkillUI.GetBaseProfessionInfo())
+    local id = prof and (prof.parentProfessionID or prof.professionID)
+    return (id and id ~= 0) and id or nil
+end
+
+local function SaveRecyclePotions(pots)
+    db.recyclePotions = {}
+    for _, itemID in ipairs(pots) do
+        db.recyclePotions[#db.recyclePotions + 1] = itemID
+        if not (C_Item.GetItemNameByID and C_Item.GetItemNameByID(itemID))
+            and C_Item.RequestLoadItemData then
+            pcall(C_Item.RequestLoadItemData, itemID)
+        end
+    end
+end
+
+-- Finds Midnight Alchemy's Recycle Potions salvage recipe in the open profession
+-- and caches its recipeID, Alchemy's base skillLineID, and accepted potion IDs.
+-- Kept dynamic so no spell or item IDs have to be hardcoded across patches.
+local function DiscoverRecycleRecipe()
+    if not (db and C_TradeSkillUI.GetAllRecipeIDs and C_TradeSkillUI.GetSalvagableItemIDs) then return false end
+    local ids = C_TradeSkillUI.GetAllRecipeIDs()
+    if not ids or #ids == 0 then return false end
+
+    local bestID, bestPotions, bestScore = nil, nil, 0
+    for _, recipeID in ipairs(ids) do
+        local info = C_TradeSkillUI.GetRecipeInfo(recipeID)
+        local name = info and info.name
+        if name then
+            local low = name:lower()
+            local score = 0
+            if low == "recycle potions" then
+                score = info.learned and 4 or 3
+            elseif low:find("recycle", 1, true) and low:find("potion", 1, true) then
+                score = info.learned and 2 or 1
+            end
+            if score > bestScore then
+                local pots = C_TradeSkillUI.GetSalvagableItemIDs(recipeID)
+                if type(pots) == "table" and #pots > 0 then
+                    bestID, bestPotions, bestScore = recipeID, pots, score
+                    if bestScore == 4 then break end
+                end
+            end
+        end
+    end
+
+    -- Fallback if the recipe name ever shifts: any non-flask salvage recipe in
+    -- the open profession whose name mentions recycling/derivate or outputs it.
+    if not bestID then
+        for _, recipeID in ipairs(ids) do
+            local pots = C_TradeSkillUI.GetSalvagableItemIDs(recipeID)
+            if type(pots) == "table" and #pots > 0 then
+                local info = C_TradeSkillUI.GetRecipeInfo(recipeID)
+                local low = info and info.name and info.name:lower() or ""
+                if not low:find("flask", 1, true) then
+                    local match = low:find("derivate", 1, true) or low:find("recycle", 1, true)
+                    if not match then
+                        for _, outID in ipairs(RecipeOutputs(recipeID)) do
+                            if IsDerivateItem(outID) then match = true; break end
+                        end
+                    end
+                    if match then
+                        bestID, bestPotions = recipeID, pots
+                        if info and info.learned then break end
+                    end
+                end
+            end
+        end
+    end
+
+    if not bestID then return false end
+    db.recycleRecipeID = bestID
+    local skillLineID = OpenBaseSkillLineID()
+    if skillLineID then db.recycleSkillLineID = skillLineID end
+    SaveRecyclePotions(bestPotions)
+    return true
+end
+
+-- Refreshes the cached potion list from the open profession, or directly from
+-- the saved recipeID if the client answers GetSalvagableItemIDs while closed.
+local function RefreshRecyclePotions()
+    if DiscoverRecycleRecipe() then return true end
+    if db and db.recycleRecipeID and C_TradeSkillUI.GetSalvagableItemIDs then
+        local ok, pots = pcall(C_TradeSkillUI.GetSalvagableItemIDs, db.recycleRecipeID)
+        if ok and type(pots) == "table" and #pots > 0 then
+            SaveRecyclePotions(pots)
+            return true
+        end
+    end
+    return db and db.recyclePotions and #db.recyclePotions > 0 or false
+end
+
+local function IsAlchemyOpen()
+    if not ShownSchematicForm() then return false end
+    local baseID = OpenBaseSkillLineID()
+    local target = (db and db.recycleSkillLineID) or ALCHEMY_SKILL_LINE_ID
+    if baseID then return baseID == target end
+    return DiscoverRecycleRecipe()
+end
+
+-- Largest stack of `itemID` across bags, warband bank and character bank.
+-- Scanning the bank tabs unconditionally matches Blizzard's own salvage flyout:
+-- crafting-accessible warband bank slots are readable away from a banker, so
+-- potions stored there can be recycled directly without opening the bank.
+-- Picking the largest stack avoids landing on a small leftover stack that can't
+-- cover a full recycle batch.
+local function FindPotionLocation(itemID)
+    local bestLoc, bestCount = nil, 0
+    local function Scan(bags)
+        for _, bag in ipairs(bags) do
+            for slot = 1, (GetContainerNumSlots(bag) or 0) do
+                local info = GetContainerItemInfo(bag, slot)
+                if info and not info.isLocked and info.itemID == itemID then
+                    local n = info.stackCount or 1
+                    if n > bestCount then
+                        local loc = ItemLocation:CreateFromBagAndSlot(bag, slot)
+                        if loc and loc:IsValid() then
+                            bestLoc, bestCount = loc, n
+                        end
+                    end
+                end
+            end
+        end
+    end
+    Scan(BAGS)
+    Scan(ACCOUNT_BAGS)
+    Scan(CHARACTER_BANK_BAGS)
+    return bestLoc, bestCount
+end
+
+local function CraftDerivate()
+    if not db.enabled then
+        Announce("Craft Planner is off - tick it on its row in the main window.")
+        return
+    end
+    if InCombatLockdown() then return end
+    if not db.runActive then
+        Announce("no run in progress - Start Run first.")
+        return
+    end
+    local need, _, entry = MissingDerivate()
+    if need <= 0 then
+        Announce("you already have enough Stabilized Derivate.")
+        RefreshPanel()
+        return
+    end
+    local potionID = db.recyclePotionID
+    if not potionID then
+        Announce("pick a potion to recycle first in /dan > Craft Planner > Options.")
+        return
+    end
+
+    if not IsAlchemyOpen() then
+        local skillLineID = db.recycleSkillLineID or (entry and entry.skillLineID) or ALCHEMY_SKILL_LINE_ID
+        pendingOpenRecipe = nil
+        pendingOpenRecycle = true
+        C_TradeSkillUI.OpenTradeSkill(skillLineID)
+        Announce("opened Alchemy - press Craft Derivate again to recycle.")
+        return
+    end
+    if UnitCastingInfo("player") or UnitChannelInfo("player") then
+        Announce("wait for the current craft to finish first.")
+        return
+    end
+
+    if not db.recycleRecipeID then DiscoverRecycleRecipe() end
+    local recipeID = db.recycleRecipeID
+    if not recipeID then
+        Announce("|cffff8080couldn't find the Recycle Potions recipe in Alchemy.|r")
+        return
+    end
+    local rInfo = C_TradeSkillUI.GetRecipeInfo(recipeID)
+    if rInfo and rInfo.learned == false then
+        Announce("this character doesn't know %s.", rInfo.name or "Recycle Potions")
+        return
+    end
+
+    local loc, stackCount = FindPotionLocation(potionID)
+    if not loc then
+        local owned = OwnedCount(potionID)
+        if owned > 0 then
+            Announce("%s (%d owned) isn't loaded in any bag or bank slot yet - click Open Warbank once or move a stack to your bags.",
+                PotionLabel(potionID), owned)
+        else
+            Announce("|cffff8080no %s on hand|r - buy or craft some first.", PotionLabel(potionID))
+        end
+        return
+    end
+
+    -- For salvage recipes, Blizzard stores the required input count per cast in
+    -- schematic.quantityMax (same field ProfessionsRecipeSchematicForm reads).
+    local schem = C_TradeSkillUI.GetRecipeSchematic(recipeID, false)
+    local isSalvage = not (Enum.TradeskillRecipeType and Enum.TradeskillRecipeType.Salvage)
+        or (schem and schem.recipeType == Enum.TradeskillRecipeType.Salvage)
+    local perCast = (schem and isSalvage and schem.quantityMax and schem.quantityMax > 0) and schem.quantityMax or 1
+    local canCast = math.floor(stackCount / perCast)
+    if canCast < 1 then
+        Announce("|cffff8080not enough %s in one stack|r (have %d, need at least %d per recycle).",
+            PotionLabel(potionID), stackCount, perCast)
+        return
+    end
+
+    local casts = math.min(need, canCast)
+    -- Recycle Potions can also consume a vendor reagent (e.g. Oil of Heartwood).
+    -- Skip anything in the salvageable potion list in case the client ever lists
+    -- salvage targets inside reagentSlotSchematics.
+    local isSalvageItem = {}
+    for _, id in ipairs(db.recyclePotions or {}) do isSalvageItem[id] = true end
+    for _, r in ipairs(RecipeReagents(recipeID)) do
+        if not isSalvageItem[r.ids[1]] then
+            local have = HaveOf(r.ids, OwnedCount)
+            if have < r.qty then
+                Announce("|cffff8080missing %dx %s|r to recycle potions.", r.qty - have, ItemName(r.ids[1]))
+                return
+            end
+            local maxByReagent = math.floor(have / r.qty)
+            if maxByReagent < casts then casts = maxByReagent end
+        end
+    end
+
+    if casts < need then
+        Announce("enough materials for %d of %d recycles - recycling %d.", casts, need, casts)
+    end
+    C_TradeSkillUI.CraftSalvage(recipeID, casts, loc)
+end
+
+local function OpenRecyclePotionMenu(anchor)
+    if not RefreshRecyclePotions() then
+        Announce("open Alchemy once on an alchemist so Craft Planner can load the Recycle Potions list.")
+        return
+    end
+    local sorted = {}
+    for _, id in ipairs(db.recyclePotions) do
+        sorted[#sorted + 1] = {
+            id = id,
+            name = ItemName(id),
+            quality = ItemQuality(id) or 0,
+        }
+    end
+    table.sort(sorted, function(a, b)
+        local an, bn = a.name:lower(), b.name:lower()
+        if an ~= bn then return an < bn end
+        if a.quality ~= b.quality then return a.quality < b.quality end
+        return a.id < b.id
+    end)
+    local items = { { value = false, text = "None" } }
+    for _, p in ipairs(sorted) do
+        local label = PotionLabel(p.id)
+        local have = OwnedCount(p.id)
+        if have > 0 then label = label .. " (" .. have .. ")" end
+        items[#items + 1] = { value = p.id, text = label }
+    end
+    DUI_ShowScrollDropdown(anchor, items, function(val)
+        db.recyclePotionID = val or nil
+        anchor:SetValue(PotionLabel(db.recyclePotionID))
+        RefreshPanel()
+    end, db.recyclePotionID or false, { width = 260 })
+end
+
+-------------------------------------------------------------------------------
 -- Plan editing
 -------------------------------------------------------------------------------
 
@@ -1165,6 +1509,7 @@ local function AddOpenRecipe(count)
             concentrate and ", with concentration" or "")
     end
     ReagentsFor(entry) -- saves the crafter's own reading on the entry
+    DiscoverRecycleRecipe()
     local cost, _, childID, why = ConcentrationFor(info.recipeID, tx, (CraftReagents(entry, tx, 1)))
     entry.concCost = cost or (why ~= "unread" and 0 or nil)
     entry.childSkillLineID = childID or RecipeChildSkillLine(info.recipeID)
@@ -1191,7 +1536,7 @@ local LIST_H, REAGENT_LIST_H, ROW_H = 176, 154, 22
 local config = DUI_CreateConfigFrame("DUI_CraftPlannerConfig", "Craft Planner",
     PANEL_W, DUI_PANEL_H, "DUI_CraftPlannerBtn")
 
-local hereText, runText, concText, startBtn
+local hereText, runText, concText, startBtn, derivateBtn, recycleBtn
 local planBox, reagentBox
 local planRows, reagentRows = {}, {}
 
@@ -1384,10 +1729,10 @@ local function BuildPanel()
         { color = { 0.85, 0.85, 0.85 } })
     L:Gap(24)
 
-    MakeButton(config, "Craft", 120, 40, L:Y(), function() Craft() end, "Craft",
+    MakeButton(config, "Craft", 90, 40, L:Y(), function() Craft() end, "Craft",
         { body = "First click opens the profession on the next recipe assigned to this character; the second crafts it. Pinned reagent tiers (Reagents section) replace Blizzard's allocation for those reagents, and concentration follows the Conc toggle on the plan row.",
           note = "Blizzard's own Create button works too - the result is counted either way, but it uses its own tiers." })
-    MakeButton(config, "Deposit", 120, 170, L:Y(), function() Deposit(true) end, "Deposit",
+    MakeButton(config, "Deposit", 90, 138, L:Y(), function() Deposit(true) end, "Deposit",
         { body = "Moves this character's crafted items for the run, and any bought reagents the run still needs, into the warband bank.",
           note = "A bank has to be open." })
     -- A stand-in that only looks like Open Warbank: the real one is a secure button
@@ -1395,7 +1740,7 @@ local function BuildPanel()
     -- Being in the panel, this one is clipped by the pane like everything else, so
     -- while the real button is down (slot scrolled part out of view, combat, module
     -- off) the panel shows this instead of a hole.
-    local slot = MakeButton(config, "Open Warbank", 130, 300, L:Y(), function()
+    local slot = MakeButton(config, "Open Warbank", 124, 236, L:Y(), function()
         if not db.enabled then
             Announce("Craft Planner is off - tick it on its row in the main window.")
         elseif InCombatLockdown() then
@@ -1405,6 +1750,11 @@ local function BuildPanel()
         end
     end, "Open Warbank", { body = "Casts Warband Bank Distance Inhibitor, which opens the warband bank wherever you are." })
     config.warbankSlot = slot
+    derivateBtn = MakeButton(config, "Craft Derivate", 172, 368, L:Y(), function() CraftDerivate() end,
+        "Craft Stabilized Derivate",
+        { body = "Recycles the potion chosen under Options to craft the Stabilized Derivate your next craft is missing.",
+          note = "Shown only while Stabilized Derivate is missing. Opens Alchemy first if it isn't open yet; a second click recycles." })
+    derivateBtn:Hide()
     L:Advance(DUI_LAYOUT.ROW + 6)
 
     L:Header("Run")
@@ -1488,6 +1838,14 @@ local function BuildPanel()
         { value = db.miniAlpha or 1,
           fmt = function(v) return string.format("%d%%", math.floor(v * 100 + 0.5)) end,
           tooltip = "How see-through the next-step window is, text and buttons included. The Theme panel's Background opacity thins only the backdrop." })
+    recycleBtn = L:Dropdown("Potion to recycle", {
+        tooltip = {
+            body = "The potion recycled by the Craft Stabilized Derivate button when your next craft is missing Stabilized Derivate.",
+            note = "Populated from Alchemy's Recycle Potions recipe. Open Alchemy once on an alchemist if the list is empty.",
+        },
+    })
+    recycleBtn:SetValue(PotionLabel(db.recyclePotionID))
+    recycleBtn:SetScript("OnClick", function(self) OpenRecyclePotionMenu(self) end)
 
     L:FitHeight()
 end
@@ -1639,6 +1997,16 @@ RefreshPanel = function()
     hereText:SetText(HereStatus())
     runText:SetText(RunStatus())
     SetConcStatus(concText)
+    if derivateBtn then
+        local need = MissingDerivate()
+        if need > 0 then
+            derivateBtn:SetText(string.format("Craft %dx Derivate", need))
+            derivateBtn:Show()
+        else
+            derivateBtn:Hide()
+        end
+    end
+    if recycleBtn then recycleBtn:SetValue(PotionLabel(db.recyclePotionID)) end
     PaintPlanList()
     PaintReagentList()
 end
@@ -1670,7 +2038,7 @@ end
 -- combat either.
 local warbankBtn = CreateFrame("Button", "DUI_CraftPlannerWarbankButton", UIParent,
     "SecureActionButtonTemplate, BackdropTemplate")
-warbankBtn:SetSize(130, 25)
+warbankBtn:SetSize(124, 25)
 warbankBtn:Hide()
 warbankBtn:SetAttribute("type", "spell")
 warbankBtn:SetAttribute("spell", WARBANK_SPELL_ID)
@@ -1751,7 +2119,11 @@ local repaintQueued = false
 -- Hoisted, so a burst doesn't build a fresh closure for its repaint.
 local function FlushPanelRepaint() repaintQueued = false; RefreshPanel() end
 local panelListener = CreateFrame("Frame")
-panelListener:SetScript("OnEvent", function()
+panelListener:SetScript("OnEvent", function(_, event)
+    if event == "TRADE_SKILL_SHOW"
+        or (event == "TRADE_SKILL_LIST_UPDATE" and not (db and db.recycleRecipeID and db.recyclePotions and #db.recyclePotions > 0)) then
+        DiscoverRecycleRecipe()
+    end
     if repaintQueued then return end
     repaintQueued = true
     C_Timer.After(0, FlushPanelRepaint)
@@ -1800,7 +2172,9 @@ DUI_CraftPlannerConfig = config
 -- the cursor (reported live).
 local MINI_W, MINI_PAD = 290, 12
 local MINI_BTN_Y = -32                       -- the button row's top
+local MINI_DERIVATE_Y = MINI_BTN_Y - 25 - 6  -- second row, shown only when Stabilized Derivate is missing
 local MINI_TEXT_Y = MINI_BTN_Y - 25 - 10     -- the step text's top, under the buttons
+local MINI_TEXT_Y_DERIVATE = MINI_DERIVATE_Y - 25 - 10
 
 -- Re-anchors the window by its top-left corner where it now stands, and saves that.
 -- StopMovingOrSizing leaves whatever anchor is nearest, and a bottom or centre
@@ -1880,44 +2254,86 @@ StyleAsTealTab(miniLogout)
 DUI_AddTooltip(miniLogout, "Logout", { body = "This character's part of the run is done. Logs out to the character list, for the next one." })
 miniLogout:Hide()
 
+-- Shown under Craft / Open Warbank while the next craft is missing Stabilized
+-- Derivate. Sits below the main row so Craft and Open Warbank never shift.
+local miniDerivate = MakeButton(mini, "Craft Stabilized Derivate", MINI_W - MINI_PAD * 2, MINI_PAD, MINI_DERIVATE_Y,
+    function() CraftDerivate() end, "Craft Stabilized Derivate",
+    { body = "Recycles the potion configured in /dan > Craft Planner > Options to craft the Stabilized Derivate this craft is missing.",
+      note = "Opens Alchemy first if it isn't open yet; a second click recycles." })
+miniDerivate:ClearAllPoints()
+miniDerivate:SetPoint("TOPLEFT", MINI_PAD, MINI_DERIVATE_Y)
+miniDerivate:Hide()
+
 local MINI_REAGENT_LINES = 6
 
 local function MiniText()
     -- The last deposit of a run ends it, so no run usually means it just finished.
-    if not db.runActive then return "|cff80ff80No run in progress - nothing left to do here.|r", "", true end
+    if not db.runActive then return "|cff80ff80No run in progress - nothing left to do here.|r", "", true, 0 end
     local entry = NextToCraft()
     if entry then
         local step = string.format("|cffffffffNext: craft %dx %s|r (%s)%s", Remaining(entry), entry.name,
             entry.profName or "?", entry.concentrate and " with concentration" or "")
         local missing = MissingFor(entry)
-        if #missing == 0 then return step, "|cff80ff80Reagents ready.|r" end
-        local lines = { "|cffff8080Missing:|r" }
-        for i, m in ipairs(missing) do
-            if i > MINI_REAGENT_LINES then
-                lines[#lines + 1] = string.format("|cff999999...and %d more - see /dan.|r", #missing - MINI_REAGENT_LINES)
-                break
+        if #missing == 0 then return step, "|cff80ff80Reagents ready.|r", false, 0 end
+        local derivateNeed, other = 0, {}
+        for _, m in ipairs(missing) do
+            if IsDerivateItem(m.itemID) then
+                derivateNeed = derivateNeed + m.count
+            else
+                other[#other + 1] = m
             end
-            lines[#lines + 1] = string.format("  %dx %s", m.count, ItemName(m.itemID))
         end
-        return step, table.concat(lines, "\n")
+        local lines = {}
+        if #other > 0 then
+            lines[#lines + 1] = "|cffff8080Missing:|r"
+            for i, m in ipairs(other) do
+                if i > MINI_REAGENT_LINES then
+                    lines[#lines + 1] = string.format("|cff999999...and %d more - see /dan.|r", #other - MINI_REAGENT_LINES)
+                    break
+                end
+                lines[#lines + 1] = string.format("  %dx %s", m.count, ItemName(m.itemID))
+            end
+        end
+        if derivateNeed > 0 then
+            if db.recyclePotionID then
+                local have = OwnedCount(db.recyclePotionID)
+                local countNote = have > 0
+                    and string.format("|cff80ff80%d on hand|r", have)
+                    or "|cffff8080none on hand|r"
+                lines[#lines + 1] = string.format("|cffffd100Recycle:|r %s (%s)", PotionLabel(db.recyclePotionID), countNote)
+            else
+                lines[#lines + 1] = "|cffff8080No recycle potion set - pick one in /dan.|r"
+            end
+        end
+        return step, table.concat(lines, "\n"), false, derivateNeed
     end
     local waiting = 0
     for _, e in ipairs(MyEntries()) do waiting = waiting + (e.toDeposit or 0) end
     if waiting > 0 then
-        return string.format("|cffffd100Crafts done - Open Warbank (or visit a bank) to put %d in the warband bank.|r", waiting), ""
+        return string.format("|cffffd100Crafts done - Open Warbank (or visit a bank) to put %d in the warband bank.|r", waiting), "", false, 0
     end
-    return "|cff80ff80Nothing left for this character.|r", "", true
+    return "|cff80ff80Nothing left for this character.|r", "", true, 0
 end
 
 RefreshMini = function()
     if not (db and mini:IsShown()) or InCombatLockdown() then return end
-    local step, reagents, done = MiniText()
+    local step, reagents, done, derivateNeed = MiniText()
+    local showDerivate = (not done) and (derivateNeed or 0) > 0
     miniCraft:SetShown(not done)
     miniWarbank:SetShown(not done)
     miniLogout:SetShown(done or false)
+    if showDerivate then
+        miniDerivate:SetText(string.format("Craft %dx Stabilized Derivate", derivateNeed))
+        miniDerivate:Show()
+    else
+        miniDerivate:Hide()
+    end
+    local textY = showDerivate and MINI_TEXT_Y_DERIVATE or MINI_TEXT_Y
+    miniStep:ClearAllPoints()
+    miniStep:SetPoint("TOPLEFT", MINI_PAD, textY)
     miniStep:SetText(step)
     miniReagents:SetText(reagents)
-    local h = -MINI_TEXT_Y + miniStep:GetStringHeight() + (reagents ~= "" and 6 + miniReagents:GetStringHeight() or 0)
+    local h = -textY + miniStep:GetStringHeight() + (reagents ~= "" and 6 + miniReagents:GetStringHeight() or 0)
     mini:SetHeight(math.ceil(h) + MINI_PAD)
 end
 
@@ -2034,7 +2450,7 @@ function SyncEvents()
     if not groupOn.craft then craftingSpell = nil end
     SetGroup("bank", on and db.runActive)
     SetGroup("trade", on and #MyEntries() > 0)
-    if not groupOn.trade then pendingOpenRecipe = nil end
+    if not groupOn.trade then pendingOpenRecipe, pendingOpenRecycle = nil, nil end
 end
 
 -- Bank data settles a moment after the open, so the deposit waits half a second
@@ -2061,11 +2477,25 @@ eventFrame:SetScript("OnEvent", function(_, event, ...)
     end
     if event == "TRADE_SKILL_SHOW" then
         RecordMyConcentration()
-        if pendingOpenRecipe then
+        local foundRecycle = DiscoverRecycleRecipe()
+        if foundRecycle then RefreshPanel() end
+        if pendingOpenRecycle then
+            pendingOpenRecycle = nil
+            -- The window's own recipe list is filled a frame after it shows; retry
+            -- discovery here if the first pass saw an empty list.
+            C_Timer.After(0.1, function()
+                if not db.recycleRecipeID and DiscoverRecycleRecipe() then RefreshPanel() end
+                if db.recycleRecipeID then C_TradeSkillUI.OpenRecipe(db.recycleRecipeID) end
+            end)
+        elseif pendingOpenRecipe then
             local recipeID = pendingOpenRecipe
             pendingOpenRecipe = nil
             -- The window's own recipe list is filled a frame after it shows.
             C_Timer.After(0.1, function() C_TradeSkillUI.OpenRecipe(recipeID) end)
+        elseif not foundRecycle then
+            C_Timer.After(0.1, function()
+                if DiscoverRecycleRecipe() then RefreshPanel() end
+            end)
         end
     elseif event == "TRADE_SKILL_ITEM_CRAFTED_RESULT" then
         OnCraftResult(...)
